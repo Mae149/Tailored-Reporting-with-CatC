@@ -69,6 +69,9 @@ import urllib3
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import catc_ap
+import catc_sites
+from catc_sites import SiteResolver
 from io import BytesIO
 from datetime import datetime, timedelta
 from collections import Counter
@@ -456,7 +459,7 @@ def select_sites(all_sites, site_filter):
 
 # ───────────────────── HEALTH + CLIENT DATA ─────────────────────
 #This is getting the data
-def get_site_health(c, ts=None):
+def get_site_health(c, ts=None, resolver=None):
     ts = ts or epoch_ms_now()
     try:
         data = c.get("/dna/intent/api/v1/site-health", params={"timestamp": ts})
@@ -466,11 +469,24 @@ def get_site_health(c, ts=None):
     rows = data.get("response", [])
     if PROBE_FIELDS and rows and DEBUG:
         log.info("site-health keys: %s", list(rows[0].keys()))
-    return {row.get("siteName"): row for row in rows}
+    out = {}
+    for row in rows:
+        sid = row.get("siteId")
+        name = row.get("siteName")
+        if resolver:
+            name = resolver.name(sid or name, default=name)
+            row["siteName"] = name
+        if sid:
+            out[sid] = row
+        if name:
+            out.setdefault(name, row)
+    return out
 
 
-def lookup_site_health(site_health, name):
-    """Case/whitespace-insensitive match so Controller doesn't default to N/A."""
+def lookup_site_health(site_health, name, site_id=None):
+    """Match on site UUID first, then case/whitespace-insensitive name."""
+    if site_id and site_id in site_health:
+        return site_health[site_id]
     if not name:
         return {}
     target = name.strip().lower()
@@ -1011,6 +1027,7 @@ def main():
         log.setLevel(logging.DEBUG)
         import catc_ap
         catc_ap.DEBUG = True          # turn on API key probing in the AP module
+        catc_sites.DEBUG = True
 
     # 1. Credentials
     host, user, password = resolve_credentials(args)
@@ -1024,7 +1041,12 @@ def main():
 
     # 3. Site discovery + selection
     site_filter = args.sites if args.sites is not None else SITE_FILTER
-    all_sites = get_all_sites(c)
+
+    resolver = SiteResolver(c).load()
+    catc_ap.SITE_RESOLVER = resolver
+    resolver.export_csv(args.out.replace(".pdf", "_site_map.csv"))
+
+    all_sites = resolver.as_site_list() or get_all_sites(c)   # legacy fallback
     if FLOORS_ONLY:
         all_sites = filter_floors(all_sites)
     sites, not_found = select_sites(all_sites, site_filter)
@@ -1035,14 +1057,18 @@ def main():
         log.error("No sites selected — check --sites. Exiting.")
         return
 
-    site_health = get_site_health(c, epoch_ms_now())
+    site_health = get_site_health(c, epoch_ms_now(), resolver)
     payload = []
     total = len(sites)
 
     # 4. Per-site collection
     for idx, s in enumerate(sites, 1):
         log.info("Processing site %d/%d: %s", idx, total, s["name"])
+        site_name = resolver.name(s["id"], default=s["name"])
+        site_hier = resolver.humanize(resolver.hierarchy(s["id"], s["hierarchy"]))
+        log.info("Processing site %d/%d: %s", idx, total, site_name)
 
+        sh = lookup_site_health(site_health, site_name, s["id"])
         sh = lookup_site_health(site_health, s["name"])
         device_list = get_site_devices(c, s["id"])
         device_list_str = "; ".join(device_list) if device_list else "None"
@@ -1112,8 +1138,8 @@ def main():
                                                        x["name"]))]
 
         payload.append({
-            "name": s["name"],
-            "hierarchy": s["hierarchy"],
+            "name": site_name,
+            "hierarchy": site_hier,
             "controller": controller,
             "devices": device_list_str,
             "metrics": metrics,
