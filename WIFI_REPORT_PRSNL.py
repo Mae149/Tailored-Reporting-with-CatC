@@ -1025,7 +1025,6 @@ def main():
     if args.debug:
         DEBUG = True
         log.setLevel(logging.DEBUG)
-        import catc_ap
         catc_ap.DEBUG = True          # turn on API key probing in the AP module
         catc_sites.DEBUG = True
 
